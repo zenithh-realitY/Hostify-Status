@@ -93,4 +93,133 @@ async def status(interaction: discord.Interaction):
 
 bot.run(os.environ['DISCORD_TOKEN'])
 PYCODE
-CMD ["python", "-u", "/app/bot.py"]
+RUN cat > /app/welcome.py <<'WELCOME_PY'
+import os
+from datetime import datetime, timezone
+import discord
+
+TOKEN = os.environ.get('WELCOME_BOT_TOKEN', '').strip()
+JOIN_CHANNEL = os.environ.get('WELCOME_CHANNEL_ID', '').strip()
+LEAVE_CHANNEL = os.environ.get('LEAVE_CHANNEL_ID', '').strip() or JOIN_CHANNEL
+ROLE_ID = os.environ.get('AUTO_ROLE_ID', '').strip()
+
+if not TOKEN or not JOIN_CHANNEL:
+    print('Welcome bot disabled: configure WELCOME_BOT_TOKEN and WELCOME_CHANNEL_ID.', flush=True)
+    raise SystemExit(0)
+
+try:
+    JOIN_CHANNEL = int(JOIN_CHANNEL)
+    LEAVE_CHANNEL = int(LEAVE_CHANNEL)
+    ROLE_ID = int(ROLE_ID) if ROLE_ID else None
+except ValueError:
+    raise SystemExit('Welcome/leave channel and auto-role IDs must be numeric.')
+
+intents = discord.Intents.default()
+intents.members = True
+client = discord.Client(intents=intents)
+
+@client.event
+async def on_ready():
+    print(f'Welcome bot connected as {client.user}', flush=True)
+
+async def post(member, joined):
+    target = JOIN_CHANNEL if joined else LEAVE_CHANNEL
+    try:
+        channel = client.get_channel(target) or await client.fetch_channel(target)
+        if getattr(getattr(channel, 'guild', None), 'id', None) != member.guild.id:
+            return
+        title = '👋 Welcome to Hostify!' if joined else '👋 Member left Hostify'
+        description = (f'Welcome {member.mention}! Thanks for joining {member.guild.name}.\n\nGet started: https://hostifybot.up.railway.app/' if joined else f'**{discord.utils.escape_markdown(member.display_name)}** has left the server.')
+        embed = discord.Embed(title=title, description=description, color=0x8B5CF6 if joined else 0xED4245, timestamp=datetime.now(timezone.utc))
+        embed.set_thumbnail(url=member.display_avatar.url)
+        if member.guild.member_count is not None:
+            embed.add_field(name='Members', value=str(member.guild.member_count))
+        embed.set_footer(text='Hostify • Community')
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.HTTPException, AttributeError) as exc:
+        print(f'Welcome/leave message failed: {type(exc).__name__}', flush=True)
+
+async def assign_member_role(member):
+    if not ROLE_ID or member.bot:
+        return
+    guild = member.guild
+    # Only assign roles in the server owning the configured welcome channel.
+    try:
+        channel = client.get_channel(JOIN_CHANNEL) or await client.fetch_channel(JOIN_CHANNEL)
+        if getattr(getattr(channel, 'guild', None), 'id', None) != guild.id:
+            return
+        role = guild.get_role(ROLE_ID)
+        me = guild.me
+        if role is None or role.is_default() or role.managed or me is None:
+            print('Auto-role skipped: role unavailable or managed.', flush=True)
+            return
+        if not me.guild_permissions.manage_roles or role >= me.top_role:
+            print('Auto-role skipped: missing Manage Roles or role hierarchy.', flush=True)
+            return
+        if any(getattr(role.permissions, p, False) for p in ('administrator', 'manage_guild', 'manage_roles', 'manage_channels', 'ban_members', 'kick_members', 'moderate_members', 'manage_webhooks', 'manage_messages', 'manage_threads', 'mention_everyone', 'manage_events', 'manage_expressions', 'manage_nicknames')):
+            print('Auto-role skipped: choose a normal member role without moderation privileges.', flush=True)
+            return
+        await member.add_roles(role, reason='Hostify automatic member role')
+    except (discord.HTTPException, AttributeError) as exc:
+        print(f'Auto-role failed: {type(exc).__name__}', flush=True)
+
+@client.event
+async def on_member_join(member):
+    await assign_member_role(member)
+    await post(member, True)
+
+@client.event
+async def on_member_remove(member):
+    await post(member, False)
+
+client.run(TOKEN)
+WELCOME_PY
+RUN cat > /app/launch.py <<'LAUNCH_PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+status = subprocess.Popen([sys.executable, '-u', '/app/bot.py'])
+welcome = None
+
+def shutdown(signum, frame):
+    for process in (status, welcome):
+        if process is not None and process.poll() is None:
+            process.terminate()
+    for process in (status, welcome):
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, shutdown)
+signal.signal(signal.SIGINT, shutdown)
+if os.getenv('WELCOME_BOT_TOKEN') and os.getenv('WELCOME_CHANNEL_ID'):
+    if os.getenv('WELCOME_BOT_TOKEN', '').strip() == os.getenv('DISCORD_TOKEN', '').strip():
+        print('Welcome bot disabled: use a different Discord bot token.', flush=True)
+    else:
+        welcome = subprocess.Popen([sys.executable, '-u', '/app/welcome.py'])
+        print('Started separate welcome bot.', flush=True)
+else:
+    print('Welcome bot not configured; status bot continues normally.', flush=True)
+
+try:
+    while status.poll() is None:
+        if welcome is not None and welcome.poll() is not None:
+            print('Welcome bot stopped; status bot remains running. Check token, intents, and channel settings.', flush=True)
+            welcome = None
+        time.sleep(1)
+finally:
+    if welcome is not None and welcome.poll() is None:
+        welcome.terminate()
+        try:
+            welcome.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            welcome.kill()
+raise SystemExit(status.returncode or 0)
+LAUNCH_PY
+CMD ["python", "-u", "/app/launch.py"]
