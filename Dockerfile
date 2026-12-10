@@ -97,38 +97,55 @@ RUN cat > /app/welcome.py <<'WELCOME_PY'
 import os
 from datetime import datetime, timezone
 import discord
+from discord import app_commands
 
 TOKEN = os.environ.get('WELCOME_BOT_TOKEN', '').strip()
 JOIN_CHANNEL = os.environ.get('WELCOME_CHANNEL_ID', '').strip()
 LEAVE_CHANNEL = os.environ.get('LEAVE_CHANNEL_ID', '').strip() or JOIN_CHANNEL
 ROLE_ID = os.environ.get('AUTO_ROLE_ID', '').strip()
-
 if not TOKEN or not JOIN_CHANNEL:
-    print('Welcome bot disabled: configure WELCOME_BOT_TOKEN and WELCOME_CHANNEL_ID.', flush=True)
-    raise SystemExit(0)
-
-try:
-    JOIN_CHANNEL = int(JOIN_CHANNEL)
-    LEAVE_CHANNEL = int(LEAVE_CHANNEL)
-    ROLE_ID = int(ROLE_ID) if ROLE_ID else None
-except ValueError:
-    raise SystemExit('Welcome/leave channel and auto-role IDs must be numeric.')
-
+    raise SystemExit('Welcome bot disabled: missing token or channel.')
+JOIN_CHANNEL = int(JOIN_CHANNEL)
+LEAVE_CHANNEL = int(LEAVE_CHANNEL)
+ROLE_ID = int(ROLE_ID) if ROLE_ID else None
+HOME_GUILD = None
+settings = {'join': JOIN_CHANNEL, 'leave': LEAVE_CHANNEL, 'role': ROLE_ID}
 intents = discord.Intents.default()
 intents.members = True
 client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+synced = False
 
 @client.event
 async def on_ready():
+    global HOME_GUILD, synced
     print(f'Welcome bot connected as {client.user}', flush=True)
+    if synced:
+        return
+    try:
+        channel = client.get_channel(JOIN_CHANNEL) or await client.fetch_channel(JOIN_CHANNEL)
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError('WELCOME_CHANNEL_ID must be a server text channel')
+        HOME_GUILD = channel.guild.id
+        guild = discord.Object(id=HOME_GUILD)
+        tree.copy_global_to(guild=guild)
+        commands = await tree.sync(guild=guild)
+        synced = True
+        print(f'Welcome slash commands synced: {len(commands)}', flush=True)
+    except (discord.HTTPException, ValueError) as exc:
+        print(f'Welcome command setup failed: {type(exc).__name__}', flush=True)
 
-async def post(member, joined):
-    target = JOIN_CHANNEL if joined else LEAVE_CHANNEL
+async def post(member, joined, test=False):
+    if member.guild.id != HOME_GUILD:
+        return False
+    target = settings['join' if joined else 'leave']
     try:
         channel = client.get_channel(target) or await client.fetch_channel(target)
-        if getattr(getattr(channel, 'guild', None), 'id', None) != member.guild.id:
-            return
-        title = '👋 Welcome to Hostify!' if joined else '👋 Member left Hostify'
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != member.guild.id:
+            return False
+        title = '👋 Welcome to Hostify!' if joined else '🚪 Member left Hostify'
+        if test:
+            title = '[TEST] ' + title
         description = (f'Welcome {member.mention}! Thanks for joining {member.guild.name}.\n\nGet started: https://hostifybot.up.railway.app/' if joined else f'**{discord.utils.escape_markdown(member.display_name)}** has left the server.')
         embed = discord.Embed(title=title, description=description, color=0x8B5CF6 if joined else 0xED4245, timestamp=datetime.now(timezone.utc))
         embed.set_thumbnail(url=member.display_avatar.url)
@@ -136,31 +153,31 @@ async def post(member, joined):
             embed.add_field(name='Members', value=str(member.guild.member_count))
         embed.set_footer(text='Hostify • Community')
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        return True
     except (discord.HTTPException, AttributeError) as exc:
         print(f'Welcome/leave message failed: {type(exc).__name__}', flush=True)
+        return False
+
+# Reject privileged roles, even if the bot has permission to assign them.
+def safe_role(role, guild):
+    me = guild.me
+    if role is None or role.is_default() or role.managed or me is None:
+        return False
+    if not me.guild_permissions.manage_roles or role >= me.top_role:
+        return False
+    forbidden = {'administrator', 'ban_members', 'kick_members', 'moderate_members', 'mention_everyone', 'mute_members', 'deafen_members', 'move_members'}
+    return not any(enabled and (name.startswith('manage_') or name in forbidden) for name, enabled in role.permissions)
 
 async def assign_member_role(member):
-    if not ROLE_ID or member.bot:
+    if member.bot or member.guild.id != HOME_GUILD or not settings['role']:
         return
-    guild = member.guild
-    # Only assign roles in the server owning the configured welcome channel.
+    role = member.guild.get_role(settings['role'])
+    if not safe_role(role, member.guild):
+        print('Auto-role skipped: unsafe role or missing permission/hierarchy.', flush=True)
+        return
     try:
-        channel = client.get_channel(JOIN_CHANNEL) or await client.fetch_channel(JOIN_CHANNEL)
-        if getattr(getattr(channel, 'guild', None), 'id', None) != guild.id:
-            return
-        role = guild.get_role(ROLE_ID)
-        me = guild.me
-        if role is None or role.is_default() or role.managed or me is None:
-            print('Auto-role skipped: role unavailable or managed.', flush=True)
-            return
-        if not me.guild_permissions.manage_roles or role >= me.top_role:
-            print('Auto-role skipped: missing Manage Roles or role hierarchy.', flush=True)
-            return
-        if any(getattr(role.permissions, p, False) for p in ('administrator', 'manage_guild', 'manage_roles', 'manage_channels', 'ban_members', 'kick_members', 'moderate_members', 'manage_webhooks', 'manage_messages', 'manage_threads', 'mention_everyone', 'manage_events', 'manage_expressions', 'manage_nicknames')):
-            print('Auto-role skipped: choose a normal member role without moderation privileges.', flush=True)
-            return
         await member.add_roles(role, reason='Hostify automatic member role')
-    except (discord.HTTPException, AttributeError) as exc:
+    except discord.HTTPException as exc:
         print(f'Auto-role failed: {type(exc).__name__}', flush=True)
 
 @client.event
@@ -171,6 +188,88 @@ async def on_member_join(member):
 @client.event
 async def on_member_remove(member):
     await post(member, False)
+
+async def authorized(interaction, admin=False):
+    if HOME_GUILD is None or interaction.guild_id != HOME_GUILD:
+        await interaction.response.send_message('This command is only available in the configured Hostify server.', ephemeral=True)
+        return False
+    if admin and not interaction.permissions.administrator:
+        await interaction.response.send_message('Server administrator permission is required.', ephemeral=True)
+        return False
+    return True
+
+@tree.command(name='help', description='Show Hostify Welcome commands')
+async def help_cmd(interaction: discord.Interaction):
+    if not await authorized(interaction): return
+    e = discord.Embed(title='Hostify Welcome • Commands', color=0x8B5CF6)
+    e.description = '`/help` Commands\n`/ping` Latency\n`/botinfo` Bot and settings\n\n**Administrator only**\n`/testwelcome` Test welcome message\n`/testleave` Test leave message\n`/welcome` Change welcome channel\n`/leave` Change leave channel\n`/autorole` Choose or disable auto-role\n\nSettings changed through commands reset to Railway defaults on restart.'
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+@tree.command(name='ping', description='Check welcome bot latency')
+async def ping(interaction: discord.Interaction):
+    if not await authorized(interaction): return
+    await interaction.response.send_message(f'🏓 Pong! {round(client.latency * 1000)} ms', ephemeral=True)
+
+@tree.command(name='botinfo', description='Show welcome bot information and current settings')
+async def botinfo(interaction: discord.Interaction):
+    if not await authorized(interaction): return
+    e = discord.Embed(title='Hostify Welcome', color=0x8B5CF6)
+    e.set_thumbnail(url=client.user.display_avatar.url)
+    e.add_field(name='Welcome channel', value=f"<#{settings['join']}>")
+    e.add_field(name='Leave channel', value=f"<#{settings['leave']}>")
+    e.add_field(name='Auto-role', value=f"<@&{settings['role']}>" if settings['role'] else 'Disabled')
+    e.add_field(name='Members', value=str(interaction.guild.member_count or 'Unknown'))
+    e.set_footer(text='Command settings last until restart')
+    await interaction.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+async def test_message(interaction, joined):
+    if not await authorized(interaction, admin=True): return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    sent = await post(interaction.user, joined, test=True)
+    await interaction.followup.send('Test message sent.' if sent else 'Message could not be sent. Check channel and bot permissions.', ephemeral=True)
+
+@tree.command(name='testwelcome', description='Send a test welcome message')
+@app_commands.default_permissions(administrator=True)
+async def testwelcome(interaction: discord.Interaction):
+    await test_message(interaction, True)
+
+@tree.command(name='testleave', description='Send a test leave message')
+@app_commands.default_permissions(administrator=True)
+async def testleave(interaction: discord.Interaction):
+    await test_message(interaction, False)
+
+async def change_channel(interaction, channel, key):
+    if not await authorized(interaction, admin=True): return
+    me = interaction.guild.me
+    if channel.guild.id != HOME_GUILD or me is None:
+        await interaction.response.send_message('Choose a channel in this server.', ephemeral=True)
+        return
+    perms = channel.permissions_for(me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        await interaction.response.send_message('The bot needs View Channel, Send Messages and Embed Links there.', ephemeral=True)
+        return
+    settings[key] = channel.id
+    await interaction.response.send_message(f'Channel set to {channel.mention} until the next restart.', ephemeral=True)
+
+@tree.command(name='welcome', description='Change the welcome channel until restart')
+@app_commands.default_permissions(administrator=True)
+async def welcome(interaction: discord.Interaction, channel: discord.TextChannel):
+    await change_channel(interaction, channel, 'join')
+
+@tree.command(name='leave', description='Change the leave channel until restart')
+@app_commands.default_permissions(administrator=True)
+async def leave(interaction: discord.Interaction, channel: discord.TextChannel):
+    await change_channel(interaction, channel, 'leave')
+
+@tree.command(name='autorole', description='Choose a normal member role, or omit role to disable until restart')
+@app_commands.default_permissions(administrator=True)
+async def autorole(interaction: discord.Interaction, role: discord.Role | None = None):
+    if not await authorized(interaction, admin=True): return
+    if role is not None and (role.guild.id != HOME_GUILD or not safe_role(role, interaction.guild)):
+        await interaction.response.send_message('Choose a non-privileged role below the bot role. The bot needs Manage Roles.', ephemeral=True)
+        return
+    settings['role'] = role.id if role else None
+    await interaction.response.send_message(f'Auto-role set to {role.mention} until restart.' if role else 'Auto-role disabled until restart.', ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 client.run(TOKEN)
 WELCOME_PY
